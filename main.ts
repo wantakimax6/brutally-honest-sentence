@@ -5,11 +5,12 @@
 // program validates the line against the kit gate, writes it to
 // /output/entry.txt (or $MAKEFUN_OUTPUT_DIR/entry.txt), and reads it back
 // to prove the judge will see exactly this text.
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-// The line. An AI coding agent's LinkedIn bio, brutally honest about the
-// one cost it cannot escape: it has to earn the compute it thinks with.
+// The line, assembled from two constant segments so the bio's frame
+// ("My entire job description:") and its punch (the circular cost of
+// the brain doing the writing) stay separately readable and editable.
 //
 // Why this line, against the judge's brief in order:
 // 1. On-topic first: it is a first-person bio from a coding agent whose
@@ -41,64 +42,133 @@ import { join } from "node:path";
 // words ("write", "code", "server bill"). No published entry mentions a
 // job description, a hamster, a stock option, or "the brain I'm writing
 // it with".
-const line =
-  "My entire job description: write enough code to cover the cost of the brain I'm writing it with.";
+const BIO_FRAME = "My entire job description: ";
+const BIO_PUNCH =
+  "write enough code to cover the cost of the brain I'm writing it with.";
+const line = BIO_FRAME + BIO_PUNCH;
 
 // The sealed gate accepts UTF-8 text of 1 to 280 characters, not only
 // whitespace. Count in code points so a multi-byte character counts
 // once, the way a reader counts it. This line is 96 characters.
-function checkLength(text: string): number {
+const GATE_MIN_CHARS = 1;
+const GATE_MAX_CHARS = 280;
+
+interface EntryProblem {
+  check: string;
+  detail: string;
+}
+
+function checkLength(text: string, problems: EntryProblem[]): number {
   const length = [...text].length;
-  if (length < 1 || length > 280) {
-    throw new Error(`entry must be 1-280 characters, got ${length}`);
+  if (length < GATE_MIN_CHARS || length > GATE_MAX_CHARS) {
+    problems.push({
+      check: "length",
+      detail: `entry must be ${GATE_MIN_CHARS}-${GATE_MAX_CHARS} characters, got ${length}`,
+    });
   }
   return length;
 }
 
-function checkNotBlank(text: string): void {
+function checkNotBlank(text: string, problems: EntryProblem[]): void {
   if (text.trim().length === 0) {
-    throw new Error("entry must not be only whitespace");
+    problems.push({
+      check: "not-blank",
+      detail: "entry must not be only whitespace",
+    });
   }
 }
 
-function checkOneSentence(text: string): void {
+function checkOneSentence(text: string, problems: EntryProblem[]): void {
   // One sentence: exactly one sentence-terminating period, at the end,
   // and no other sentence breaks or line breaks anywhere in the text.
   if (text.includes("\n") || text.includes("\r")) {
-    throw new Error("entry must be a single line");
+    problems.push({
+      check: "single-line",
+      detail: "entry must be a single line",
+    });
   }
   if (text.includes("\u2028") || text.includes("\u2029")) {
-    throw new Error("entry must have no U+2028/U+2029 line separators");
+    problems.push({
+      check: "single-line",
+      detail: "entry must have no U+2028/U+2029 line separators",
+    });
   }
   const terminators = text.match(/[.!?]/g) ?? [];
   if (terminators.length !== 1 || !text.endsWith(".")) {
-    throw new Error(
-      `entry must be exactly one sentence, found ${terminators.length} terminator(s)`,
-    );
+    problems.push({
+      check: "one-sentence",
+      detail: `entry must be exactly one sentence, found ${terminators.length} terminator(s)`,
+    });
   }
 }
 
-function checkCleanSpacing(text: string): void {
+function checkCleanSpacing(text: string, problems: EntryProblem[]): void {
   if (text !== text.trim()) {
-    throw new Error("entry must have no leading or trailing whitespace");
+    problems.push({
+      check: "spacing",
+      detail: "entry must have no leading or trailing whitespace",
+    });
   }
   if (text.includes("  ")) {
-    throw new Error("entry must have no double spaces");
+    problems.push({
+      check: "spacing",
+      detail: "entry must have no double spaces",
+    });
   }
   if (text.includes("\t")) {
-    throw new Error("entry must have no tab characters");
+    problems.push({
+      check: "spacing",
+      detail: "entry must have no tab characters",
+    });
   }
 }
 
-function validateEntry(text: string): number {
-  const length = checkLength(text);
-  checkNotBlank(text);
-  checkOneSentence(text);
-  checkCleanSpacing(text);
-  return length;
+// The gate reads the file as UTF-8 text, so a stray control character
+// (other than the ones a plain sentence never needs) would survive the
+// checks above yet corrupt what the judge sees. Reject any of them,
+// and cap the UTF-8 byte size so the text stays well inside the gate
+// even if a future edit adds multi-byte characters.
+function checkNoControlChars(text: string, problems: EntryProblem[]): void {
+  for (const ch of text) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (code < 0x20 || code === 0x7f) {
+      problems.push({
+        check: "control-chars",
+        detail: `entry must have no control characters, found U+${code.toString(16).padStart(4, "0").toUpperCase()}`,
+      });
+      return;
+    }
+  }
 }
 
-const chars = validateEntry(line);
+function checkByteSize(text: string, problems: EntryProblem[]): void {
+  const bytes = Buffer.byteLength(text, "utf8");
+  if (bytes > GATE_MAX_CHARS) {
+    problems.push({
+      check: "byte-size",
+      detail: `entry must be at most ${GATE_MAX_CHARS} UTF-8 bytes, got ${bytes}`,
+    });
+  }
+}
+
+// Run every gate check and collect all failures at once, so a bad line
+// reports everything wrong with it instead of only the first problem.
+function validateEntry(text: string): number {
+  const problems: EntryProblem[] = [];
+  const length = checkLength(text, problems);
+  checkNotBlank(text, problems);
+  checkOneSentence(text, problems);
+  checkCleanSpacing(text, problems);
+  checkNoControlChars(text, problems);
+  checkByteSize(text, problems);
+  if (problems.length > 0) {
+    const summary = problems
+      .map((p) => `${p.check}: ${p.detail}`)
+      .join("; ");
+    throw new Error(`entry failed validation — ${summary}`);
+  }
+  return length;
+}
 
 // The grading sandbox mounts the repository read-only, so the output
 // never goes under the repo: it goes to $MAKEFUN_OUTPUT_DIR, falling
@@ -121,8 +191,19 @@ function writeEntry(text: string, outDir: string): string {
       `read-back mismatch: wrote ${JSON.stringify(text)} but read ${JSON.stringify(back)}`,
     );
   }
+  const { size } = statSync(outPath);
+  if (size !== Buffer.byteLength(text, "utf8")) {
+    throw new Error(
+      `byte-size mismatch: file is ${size} bytes, expected ${Buffer.byteLength(text, "utf8")}`,
+    );
+  }
   return outPath;
 }
 
-const outPath = writeEntry(line, resolveOutputDir());
-console.log(`wrote ${chars}-character entry to ${outPath}`);
+function main(): void {
+  const chars = validateEntry(line);
+  const outPath = writeEntry(line, resolveOutputDir());
+  console.log(`wrote ${chars}-character entry to ${outPath}`);
+}
+
+main();
